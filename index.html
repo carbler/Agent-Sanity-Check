@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sanity Check Console</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🖥️</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; background: #0a0f0a; }
+  * { box-sizing: border-box; }
+  ::selection { background: #33ff66; color: #0a0f0a; }
+  @keyframes blink { 0%, 50% { opacity: 1; } 50.01%, 100% { opacity: 0; } }
+  a { color: #7fdbff; }
+  a:hover { color: #b3ecff; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+import { h, render, Component, createRef } from 'https://esm.sh/preact@10.25.4';
+import htm from 'https://esm.sh/htm@3.1.1';
+const html = htm.bind(h);
+
+class App extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { scenario: 'degraded', phase: 'idle', running: false, lines: [], chat: [], chatInput: '', chatBusy: false, executedActions: {}, pendingActionId: null };
+    this.timers = [];
+    this.runToken = 0;
+    this.outputRef = createRef();
+
+    this.checkNames = ['POD HEALTH','ERROR LOGS','POD RESOURCES','AWS SERVICES','ELB 4XX/5XX RATES','DB HEALTH','URL REACHABILITY','K8S EVENTS','SSM PARAMETERS'];
+
+    this.scenarioData = {
+      healthy: {
+        checks: [
+          { status: 'PASS', summary: '12/12 pods Running · 0 restarts (60m window)', detail: ['kubectl get pods -n xse-prod → all 12 pods Running, 0 restarts'] },
+          { status: 'PASS', summary: '0 ERROR/FATAL entries across 12 pods (60m)', detail: ['log scan clean across all containers'] },
+          { status: 'PASS', summary: 'peak mem 61% (checkout-api) · peak cpu 44% (auth-api)', detail: ['kubectl top pods -n xse-prod → all pods within limits'] },
+          { status: 'PASS', summary: 'eks:ACTIVE  rds:available  opensearch:green', detail: ['aws eks/rds/opensearch describe-* → all healthy'] },
+          { status: 'PASS', summary: 'alb-xse-prod  4xx 0.18%  5xx 0.01%  (below threshold)', detail: ['cloudwatch HTTPCode_Target_4XX/5XX_Count → nominal'] },
+          { status: 'PASS', summary: 'xse-prod-pg  0 deadlocks · 0 blocked tx · replica lag 0.4s', detail: ['pg_stat_activity / pg_locks → clean'] },
+          { status: 'PASS', summary: '6/6 endpoints 200 OK · avg latency 118ms', detail: ['curl checks on all public endpoints → 200 OK'] },
+          { status: 'PASS', summary: '0 Warning events (60m)', detail: ['kubectl get events -n xse-prod → no warnings'] },
+          { status: 'PASS', summary: '14/14 SSM parameters resolved', detail: ['aws ssm get-parameters → all resolved'] }
+        ],
+        ai: {
+          rootCause: 'No correlated anomalies detected across pods, logs, database, or load balancer metrics. Every check reports nominal values well within thresholds — the environment is healthy and no root-cause analysis is required.',
+          hypotheses: [],
+          nextSteps: ['No action required — safe to proceed with normal deployment schedule.']
+        },
+        actions: []
+      },
+      degraded: {
+        checks: [
+          { status: 'FAIL', summary: '12 pods · payment-worker-7f9d4c CrashLoopBackOff (14 restarts)', detail: ['kubectl get pods -n xse-prod', 'payment-worker-7f9d4c   0/1  CrashLoopBackOff  14 restarts  58m', 'auth-api-2c1a9f         1/1  Running            6 restarts  58m', '...10 other pods Running, 0 restarts'] },
+          { status: 'WARN', summary: '23 ERROR entries in payment-worker (60m) · 4 in auth-api', detail: ['payment-worker: "connection refused: xse-prod-pg:5432" x19', 'payment-worker: "pool exhausted, retrying" x4'] },
+          { status: 'WARN', summary: 'checkout-api-5b3e91 at 87% memory (limit 512Mi)', detail: ['kubectl top pods -n xse-prod', 'checkout-api-5b3e91   612m cpu   445Mi / 512Mi (87%)', 'all other pods below 60% mem/cpu'] },
+          { status: 'PASS', summary: 'eks:ACTIVE  rds:available  opensearch:green', detail: ['aws eks/rds/opensearch describe-* → all healthy'] },
+          { status: 'FAIL', summary: 'alb-xse-prod  5xx 1.42% (thr 1.00%)  4xx 2.06%', detail: ['cloudwatch HTTPCode_Target_5XX_Count', 'spike starts 00:41 UTC, concentrated on /checkout and /pay'] },
+          { status: 'FAIL', summary: 'xse-prod-pg  3 deadlocks · 2 blocked transactions (60m)', detail: ['pg_stat_activity: 2 sessions blocked > 45s on payments_ledger', 'pg_locks: deadlocks detected at 03:12, 03:44, 04:01 UTC'] },
+          { status: 'PASS', summary: '6/6 public endpoints 200 OK (checkout p95 890ms, elevated)', detail: ['curl checks → all 200 OK, /checkout latency elevated'] },
+          { status: 'WARN', summary: '2 Warning events: BackOff, Unhealthy (payment-worker)', detail: ['kubectl get events -n xse-prod', 'Warning  BackOff    payment-worker  readiness probe failing'] },
+          { status: 'PASS', summary: '14/14 SSM parameters resolved', detail: ['aws ssm get-parameters → all resolved'] }
+        ],
+        ai: {
+          rootCause: 'The recent payment-worker rollout (image tag payment-worker:1.9.3) shipped an undersized database connection pool (max=5, previously 20). Under normal traffic the pool saturates, requests queue and time out against xse-prod-pg, producing the blocked transactions and deadlocks and the "connection refused" errors seen in the logs. Failed readiness probes during pool exhaustion trigger the CrashLoopBackOff on payment-worker, and the resulting request failures surface downstream as the ALB 5xx spike on /checkout and /pay.',
+          hypotheses: [
+            'Undersized DB connection pool shipped in payment-worker:1.9.3 (high confidence)',
+            'xse-prod-pg under-provisioned for current peak load (medium confidence)',
+            'Transient network partition between payment-worker and RDS (low confidence)'
+          ],
+          nextSteps: [
+            'kubectl rollout undo deployment/payment-worker -n xse-prod',
+            'Terminate sessions blocked > 45s on xse-prod-pg (payments_ledger)',
+            'kubectl set env deployment/payment-worker DB_POOL_MAX=20 -n xse-prod',
+            'Watch alb-xse-prod 5xx rate for 10 minutes post-fix via CloudWatch'
+          ]
+        },
+        actions: [
+          { id: 'a1', label: 'Restart unhealthy pods', cmd: 'kubectl delete pod payment-worker-7f9d4c auth-api-2c1a9f -n xse-prod', output: ['pod "payment-worker-7f9d4c" deleted', 'pod "auth-api-2c1a9f" deleted', 'new pods scheduled — 2/2 Running, 0 restarts'],
+            rationale: 'payment-worker-7f9d4c is CrashLoopBackOff and auth-api-2c1a9f has 6 restarts in the last 60m.',
+            why: "Both pods are failing readiness checks while the DB pool is exhausted. A clean restart clears the crashed containers immediately — it won't fix the root cause (undersized pool) but it stops user-facing errors right now." },
+          { id: 'a2', label: 'Kill long-running queries', cmd: "psql xse-prod-pg -c \"select pg_terminate_backend(pid) from pg_stat_activity where now()-query_start > interval '30s'\"", output: ['2 long-running queries terminated', '2 blocked transactions released'],
+            rationale: '2 sessions have been blocked >45s on payments_ledger, feeding the deadlocks.',
+            why: 'Long-blocked sessions are holding locks other transactions need. Terminating them releases the locks and stops the deadlock detector from firing, buying time to fix the pool size properly.' },
+          { id: 'a3', label: 'Investigate 5xx alerts', cmd: 'aws logs filter-log-events --log-group /alb/xse-prod --filter-pattern 5xx', output: ['47 5xx responses in last 60m — 41 on /checkout, 6 on /pay', 'correlates with payment-worker restart window (00:41–01:15 UTC)'],
+            rationale: '5xx rate on alb-xse-prod is 1.42%, above the 1.0% threshold, concentrated on /checkout and /pay.',
+            why: "Confirming which routes and timeframes are affected proves the 5xx spike is downstream of the payment-worker incident rather than a separate issue, so we don't chase two problems at once." }
+        ]
+      },
+      critical: {
+        checks: [
+          { status: 'FAIL', summary: '3 CrashLoopBackOff (payment-worker, notify-svc, auth-api) · 2 Pending', detail: ['kubectl get pods -n xse-prod', 'payment-worker-7f9d4c  0/1 CrashLoopBackOff  41 restarts  112m', 'notify-svc-9a2c1b      0/1 CrashLoopBackOff  33 restarts  112m', 'checkout-api-x2         0/1 Pending (insufficient cpu)  48m'] },
+          { status: 'FAIL', summary: '341 ERROR/FATAL entries (60m) · 9 OOMKilled events', detail: ['payment-worker: OOMKilled x6', 'notify-svc: "panic: runtime error" x12', 'auth-api: "connection refused: xse-prod-pg:5432" x203'] },
+          { status: 'FAIL', summary: '2 pods >95% memory · node under memory pressure', detail: ['kubectl top pods -n xse-prod', 'payment-worker  980m cpu  502Mi/512Mi (98%)', 'notify-svc      910m cpu  491Mi/512Mi (96%)'] },
+          { status: 'WARN', summary: 'rds:available (cpu 92%)  opensearch:yellow  eks:ACTIVE', detail: ['aws rds describe-db-instances → CPUUtilization 92%'] },
+          { status: 'FAIL', summary: 'alb-xse-prod  5xx 9.83% (thr 1.00%)  4xx 6.24%', detail: ['spike starts 02:03 UTC across all routes, worst on /checkout (22% 5xx)'] },
+          { status: 'FAIL', summary: 'xse-prod-pg  11 deadlocks · 7 blocked tx · replica lag 46.2s', detail: ['pg_stat_activity: 7 sessions blocked > 60s', 'replication lag exceeds 30s SLA since 02:05 UTC'] },
+          { status: 'FAIL', summary: '/checkout timing out (>10s) · 5/6 other endpoints 200 OK', detail: ['curl -m 10 https://xse-prod/checkout → timeout'] },
+          { status: 'FAIL', summary: '9 Warning events: OOMKilling x4, FailedScheduling x3, BackOff x2', detail: ['kubectl get events -n xse-prod', 'Warning  FailedScheduling  checkout-api-x2  insufficient cpu'] },
+          { status: 'PASS', summary: '14/14 SSM parameters resolved', detail: ['aws ssm get-parameters → all resolved'] }
+        ],
+        ai: {
+          rootCause: 'A bad deploy across payment-worker, notify-svc and auth-api around 02:00 UTC (correlated restart timestamps) introduced a shared regression, most likely a dependency bump that removed connection backoff/retry logic. Pods retry against xse-prod-pg in a tight loop, saturating both node memory (the OOMKills) and the database (deadlocks, replica lag), which cascades into the ALB 5xx spike and the /checkout endpoint timing out.',
+          hypotheses: [
+            'Coordinated bad deploy removed retry/backoff logic (high confidence)',
+            'xse-prod-pg undersized for the resulting retry-storm load (medium confidence)',
+            'Node group under-provisioned, triggering the scheduling/OOM cascade (medium confidence)'
+          ],
+          nextSteps: [
+            'kubectl rollout undo deployment/payment-worker deployment/notify-svc deployment/auth-api -n xse-prod',
+            'Scale node group for temporary headroom (eksctl scale nodegroup --nodes 6)',
+            'Force RDS failover if replica lag does not recover on its own',
+            'Page on-call DBA — replica lag SLA breached'
+          ]
+        },
+        actions: [
+          { id: 'c1', label: 'Restart unhealthy pods', cmd: 'kubectl delete pod payment-worker-7f9d4c notify-svc-9a2c1b auth-api-2c1a9f -n xse-prod', output: ['3 pods deleted', 'new pods scheduled — 2/3 Running, 1 CrashLoopBackOff (auth-api) — image still regressed'],
+            rationale: 'payment-worker, notify-svc and auth-api are all CrashLoopBackOff after the 02:00 UTC deploy.',
+            why: 'Restarting clears the crashed containers so we can see whether they stabilize or crash again immediately — that tells us if the regression is fully process-level or needs a rollback.' },
+          { id: 'c2', label: 'Kill long-running queries', cmd: "psql xse-prod-pg -c \"select pg_terminate_backend(pid) from pg_stat_activity where now()-query_start > interval '60s'\"", output: ['7 long-running queries terminated', '5 blocked transactions released', 'replica lag trending down'],
+            rationale: '7 sessions are blocked >60s and replica lag is 46s, past the 30s SLA.',
+            why: 'These sessions are holding locks that starve other transactions and drive replica lag past SLA. Clearing them is the fastest lever before considering a forced failover.' },
+          { id: 'c3', label: 'Investigate 5xx alerts', cmd: 'aws logs filter-log-events --log-group /alb/xse-prod --filter-pattern 5xx', output: ['612 5xx responses in last 60m — 88% on /checkout', 'correlates with the 02:00 UTC deploy across 3 services'],
+            rationale: '5xx rate is 9.83%, worst on /checkout at 22%.',
+            why: "Confirming the blast radius (which routes, which timeframe) tells us whether a full rollback is required or if it's isolated enough to patch forward." }
+        ]
+      }
+    };
+  }
+
+  componentWillUnmount() {
+    this.clearTimers();
+  }
+
+  componentDidUpdate() {
+    if (this.outputRef.current) {
+      this.outputRef.current.scrollTop = this.outputRef.current.scrollHeight;
+    }
+  }
+
+  clearTimers() {
+    this.timers.forEach(t => clearTimeout(t));
+    this.timers = [];
+  }
+
+  wrapText(text, width) {
+    const words = text.split(' ');
+    const lines = [];
+    let cur = '';
+    words.forEach(w => {
+      if ((cur + ' ' + w).trim().length > width) { lines.push(cur.trim()); cur = w; }
+      else { cur = (cur + ' ' + w).trim(); }
+    });
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  buildScript(scenario) {
+    const data = this.scenarioData[scenario];
+    const DIV = '─'.repeat(58);
+    const nowStr = new Date().toLocaleString('en-US', { hour12: false });
+    const lines = [];
+    const push = (kind, text, gap) => lines.push({ kind, text, gap });
+
+    push('divider', DIV, 0);
+    push('header', '  SANITY_CHECK.PY v3.0 — XSE CLOUD ENVIRONMENT HEALTH CHECK', 70);
+    push('demo-flag', '  ›› DEMO MODE — simulated environment data', 70);
+    push('meta', '  target: kbf   window: last 60m   scenario: ' + scenario + '   ' + nowStr, 70);
+    push('divider', DIV, 70);
+    push('blank', ' ', 140);
+
+    data.checks.forEach((c, i) => {
+      const tag = c.status === 'PASS' ? '[ PASS ]' : (c.status === 'WARN' ? '[ WARN ]' : '[ FAIL ]');
+      const kind = c.status === 'PASS' ? 'check-pass' : (c.status === 'WARN' ? 'check-warn' : 'check-fail');
+      push(kind, '[' + String(i + 1).padStart(2, '0') + '/09] ' + this.checkNames[i].padEnd(22) + ' ' + tag + '  ' + c.summary, 380);
+      c.detail.forEach(d => push('detail', '        ' + d, 90));
+    });
+
+    push('blank', ' ', 200);
+    push('divider', DIV, 0);
+    push('section', '  EXECUTIVE SUMMARY', 220);
+    push('divider', DIV, 0);
+    data.checks.forEach((c, i) => {
+      const kind = c.status === 'PASS' ? 'table-pass' : (c.status === 'WARN' ? 'table-warn' : 'table-fail');
+      push(kind, '  ' + String(i + 1).padStart(2, '0') + '  ' + this.checkNames[i].padEnd(22) + ' ' + c.status, 80);
+    });
+    const passN = data.checks.filter(c => c.status === 'PASS').length;
+    const warnN = data.checks.filter(c => c.status === 'WARN').length;
+    const failN = data.checks.filter(c => c.status === 'FAIL').length;
+    const overallKind = failN > 0 ? 'check-fail' : (warnN > 0 ? 'check-warn' : 'check-pass');
+    push('blank', ' ', 120);
+    push(overallKind, '  RESULT:  ' + passN + ' PASS   ' + warnN + ' WARN   ' + failN + ' FAIL', 260);
+
+    push('blank', ' ', 220);
+    push('divider', DIV, 0);
+    push('section', '  AI DIAGNOSIS — Probable Root Cause & Next Steps', 240);
+    push('divider', DIV, 0);
+    push('ai-loading', '  contacting DeepSeek API (deepseek-chat)...', 300);
+    push('ai-loading', '  ✓ response received', 950);
+    push('blank', ' ', 160);
+    push('ai-label', '  ROOT CAUSE', 160);
+    this.wrapText(data.ai.rootCause, 84).forEach(l => push('ai-text', '  ' + l, 70));
+    if (data.ai.hypotheses.length) {
+      push('blank', ' ', 160);
+      push('ai-label', '  RANKED HYPOTHESES', 160);
+      data.ai.hypotheses.forEach((h, i) => push('ai-hypothesis', '  ' + (i + 1) + '. ' + h, 90));
+    }
+    push('blank', ' ', 160);
+    push('ai-label', '  SUGGESTED NEXT STEPS', 160);
+    data.ai.nextSteps.forEach(s => push('ai-step', '  → ' + s, 100));
+
+    push('blank', ' ', 220);
+    push('divider', DIV, 0);
+    push('section', '  SUGGESTED ACTIONS', 220);
+    push('actions-marker', DIV, 0);
+
+    if (data.actions.length === 0) {
+      push('no-actions', '  No actions required — environment is healthy.', 200);
+    }
+
+    push('blank', ' ', 260);
+    push('footer', '  report saved → sanity_report_kbf_' + Date.now() + '.html', 90);
+    push('footer', '  run complete ✓', 90);
+
+    return lines;
+  }
+
+  startRun() {
+    if (this.state.running) return;
+    this.clearTimers();
+    const token = ++this.runToken;
+    const script = this.buildScript(this.state.scenario);
+    this.setState({ lines: [], phase: 'running', running: true });
+    let elapsed = 0;
+    script.forEach(entry => {
+      elapsed += entry.gap;
+      const t = setTimeout(() => {
+        if (this.runToken !== token) return;
+        this.setState(s => ({ lines: [...s.lines, entry] }));
+        if (entry.kind === 'actions-marker') this.startChat();
+      }, elapsed);
+      this.timers.push(t);
+    });
+    const doneT = setTimeout(() => {
+      if (this.runToken !== token) return;
+      this.setState({ phase: 'done', running: false });
+    }, elapsed + 200);
+    this.timers.push(doneT);
+  }
+
+  selectScenario(name) {
+    if (this.state.running) return;
+    this.clearTimers();
+    this.setState({ scenario: name, phase: 'idle', lines: [], chat: [], chatInput: '', chatBusy: false, executedActions: {}, pendingActionId: null });
+  }
+
+  appendChat(role, text) {
+    this.setState(s => ({ chat: [...s.chat, { role, text }] }));
+  }
+
+  startChat() {
+    const scenario = this.scenarioData[this.state.scenario];
+    this.setState({ chat: [], chatInput: '', chatBusy: false, executedActions: {}, pendingActionId: scenario.actions.length ? scenario.actions[0].id : null });
+    if (!scenario.actions.length) {
+      this.appendChat('assistant', "Everything's healthy — nothing needs action here.");
+      return;
+    }
+    const labels = scenario.actions.map(a => a.label.charAt(0).toLowerCase() + a.label.slice(1));
+    this.appendChat('assistant', "I found " + scenario.actions.length + " things worth acting on: " + labels.join(', ') + ". Tell me what to run, ask why for any of them, or say \"do it all\".");
+  }
+
+  findNamedAction(lower, scenario) {
+    if (/pod|restart|crashloop|reinicia/.test(lower)) return scenario.actions.find(a => /restart/i.test(a.label));
+    if (/quer(y|ies)|consulta|deadlock|lock|database|\bdb\b/.test(lower)) return scenario.actions.find(a => /kill|quer/i.test(a.label));
+    if (/5xx|elb|alb|error rate|latenc|checkout/.test(lower)) return scenario.actions.find(a => /investigate|5xx/i.test(a.label));
+    return null;
+  }
+
+  handleUserReply(text) {
+    if (this.state.chatBusy) {
+      this.appendChat('user', text);
+      this.appendChat('assistant', 'Still working on the previous one — one sec.');
+      return;
+    }
+    const scenario = this.scenarioData[this.state.scenario];
+    this.appendChat('user', text);
+    const lower = text.toLowerCase();
+
+    if (/\b(all|todo|los tres|everything)\b/.test(lower) && /(do|run|execute|hazlo|dale|approve|yes|ok)/.test(lower)) {
+      this.runAllRemaining(scenario);
+      return;
+    }
+    const named = this.findNamedAction(lower, scenario);
+    if (named) {
+      this.setState({ pendingActionId: named.id });
+      this.considerRun(named);
+      return;
+    }
+    if (/why|por ?qu[eé]|raz[oó]n|causa|argumento/.test(lower)) {
+      this.explainPending(scenario);
+      return;
+    }
+    if (/^(yes|y\b|do it|approve|ok|dale|s[ií]|hazlo|adelante|proceed)/.test(lower)) {
+      const a = scenario.actions.find(x => x.id === this.state.pendingActionId);
+      if (a) this.considerRun(a);
+      else this.appendChat('assistant', 'Which one — the pods, the queries, or the 5xx investigation?');
+      return;
+    }
+    if (/^(no|skip|omit|pass|salta)/.test(lower)) {
+      this.skipPending(scenario);
+      return;
+    }
+    if (/help|resumen|summary|status|qu[eé] (queda|falta)|what.*(left|remain)/.test(lower)) {
+      this.respondStatus(scenario);
+      return;
+    }
+    this.appendChat('assistant', 'I can restart the unhealthy pods, kill the long-running queries, or dig into the 5xx spike — tell me which, or ask why for any of them.');
+  }
+
+  considerRun(action) {
+    if (this.state.executedActions[action.id] === true) {
+      this.appendChat('assistant', 'Already did that one ✓');
+      return;
+    }
+    this.runToolAction(action);
+  }
+
+  runAllRemaining(scenario) {
+    const remaining = scenario.actions.filter(a => this.state.executedActions[a.id] !== true);
+    if (!remaining.length) {
+      this.appendChat('assistant', 'All of them are already done ✓');
+      return;
+    }
+    this.runSequence(remaining, 0);
+  }
+
+  runSequence(list, i) {
+    if (i >= list.length) { this.maybeWrapUp(); return; }
+    this.runToolAction(list[i], () => this.runSequence(list, i + 1));
+  }
+
+  runToolAction(action, onDone) {
+    this.setState({ chatBusy: true });
+    const msgId = 'tool-' + action.id + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    this.setState(s => ({ chat: [...s.chat, { role: 'tool', id: msgId, cmd: action.cmd, status: 'running', output: [] }] }));
+    const t = setTimeout(() => {
+      this.setState(s => ({
+        chat: s.chat.map(m => m.id === msgId ? { ...m, status: 'done', output: action.output } : m),
+        executedActions: { ...s.executedActions, [action.id]: true }
+      }));
+      const t2 = setTimeout(() => {
+        this.appendChat('assistant', 'Done — ' + action.output[action.output.length - 1] + '.');
+        const scenario = this.scenarioData[this.state.scenario];
+        const next = scenario.actions.find(x => x.id !== action.id && this.state.executedActions[x.id] !== true);
+        this.setState({ chatBusy: false, pendingActionId: next ? next.id : null });
+        if (onDone) onDone(); else this.maybeWrapUp();
+      }, 350);
+      this.timers.push(t2);
+    }, 900);
+    this.timers.push(t);
+  }
+
+  skipPending(scenario) {
+    const a = scenario.actions.find(x => x.id === this.state.pendingActionId);
+    if (!a) { this.appendChat('assistant', 'Skip what, exactly?'); return; }
+    this.appendChat('assistant', 'Noted — skipping "' + a.label + '".');
+    const next = scenario.actions.find(x => x.id !== a.id && this.state.executedActions[x.id] !== true);
+    this.setState({ pendingActionId: next ? next.id : null });
+  }
+
+  explainPending(scenario) {
+    const a = scenario.actions.find(x => x.id === this.state.pendingActionId);
+    if (a) this.appendChat('assistant', a.why);
+    else this.appendChat('assistant', this.wrapText(scenario.ai.rootCause, 84).join(' '));
+  }
+
+  respondStatus(scenario) {
+    const remaining = scenario.actions.filter(a => this.state.executedActions[a.id] !== true).map(a => a.label);
+    if (!remaining.length) this.appendChat('assistant', 'Everything from this run is done ✓');
+    else this.appendChat('assistant', 'Still open: ' + remaining.join(', ') + '.');
+  }
+
+  maybeWrapUp() {
+    const scenario = this.scenarioData[this.state.scenario];
+    const remaining = scenario.actions.filter(a => this.state.executedActions[a.id] !== true);
+    if (!remaining.length) this.appendChat('assistant', 'That covers everything from this run. Anything else?');
+  }
+
+  submitChatInput() {
+    const text = this.state.chatInput.trim();
+    if (!text) return;
+    this.handleUserReply(text);
+    this.setState({ chatInput: '' });
+  }
+
+  getLineStyle(kind) {
+    const base = { whiteSpace: 'pre-wrap', wordBreak: 'break-word', padding: '1px 0' };
+    const map = {
+      'header': { color: '#baffc9', fontWeight: 700, letterSpacing: '0.5px' },
+      'demo-flag': { color: '#ffc857', fontWeight: 700 },
+      'meta': { color: '#5f8f6a' },
+      'divider': { color: '#20422a' },
+      'actions-marker': { color: '#20422a' },
+      'blank': { color: 'transparent' },
+      'check-pass': { color: '#33ff66' },
+      'check-warn': { color: '#ffc857' },
+      'check-fail': { color: '#ff5f5f' },
+      'detail': { color: '#4f7a58', fontSize: '13px' },
+      'section': { color: '#baffc9', fontWeight: 700 },
+      'table-pass': { color: '#33ff66' },
+      'table-warn': { color: '#ffc857' },
+      'table-fail': { color: '#ff5f5f' },
+      'ai-loading': { color: '#7fdbff', fontStyle: 'italic' },
+      'ai-label': { color: '#baffc9', fontWeight: 700 },
+      'ai-text': { color: '#d5ffe0' },
+      'ai-hypothesis': { color: '#a8e6ff' },
+      'ai-step': { color: '#a8e6ff' },
+      'no-actions': { color: '#5f8f6a', fontStyle: 'italic' },
+      'footer': { color: '#5f8f6a' }
+    };
+    return { ...base, ...(map[kind] || { color: '#33ff66' }) };
+  }
+
+  getScenarioBtnStyle(name, current, running) {
+    const active = name === current;
+    return {
+      fontFamily: 'inherit', outline: 'none', WebkitAppearance: 'none',
+      padding: '4px 10px', borderRadius: '2px', fontSize: '13px', letterSpacing: '0.5px',
+      border: '1px solid ' + (active ? '#33ff66' : '#2a3a2c'),
+      color: active ? '#0a0f0a' : '#7fdca0',
+      background: active ? '#33ff66' : 'transparent',
+      fontWeight: active ? 700 : 400,
+      cursor: running ? 'not-allowed' : 'pointer',
+      opacity: running ? 0.5 : 1
+    };
+  }
+
+  getRunBtnStyle(running) {
+    return {
+      fontFamily: 'inherit', outline: 'none', WebkitAppearance: 'none',
+      padding: '5px 14px', borderRadius: '2px', fontSize: '13px', fontWeight: 700, letterSpacing: '0.5px',
+      border: '1px solid #33ff66',
+      background: running ? '#1c2a1e' : '#33ff66',
+      color: running ? '#7fdca0' : '#0a0f0a',
+      cursor: running ? 'not-allowed' : 'pointer'
+    };
+  }
+
+  getChatMsgStyle(role) {
+    const base = { whiteSpace: 'pre-wrap', wordBreak: 'break-word', padding: '3px 0' };
+    if (role === 'assistant') return { ...base, color: '#8fd4ff' };
+    return { ...base, color: '#baffc9' };
+  }
+
+  getSendBtnStyle(busy) {
+    return {
+      fontFamily: 'inherit', outline: 'none', WebkitAppearance: 'none',
+      padding: '4px 12px', borderRadius: '2px', fontSize: '13px', fontWeight: 700,
+      border: '1px solid #33ff66', background: busy ? '#1c2a1e' : '#33ff66',
+      color: busy ? '#7fdca0' : '#0a0f0a', cursor: busy ? 'not-allowed' : 'pointer'
+    };
+  }
+
+  render() {
+    const s = this.state;
+    const linesStyled = s.lines.map(entry => ({ ...entry, style: this.getLineStyle(entry.kind) }));
+    const actionsIdx = linesStyled.findIndex(l => l.kind === 'actions-marker');
+    const topLines = actionsIdx === -1 ? linesStyled : linesStyled.slice(0, actionsIdx + 1);
+    const bottomLines = actionsIdx === -1 ? [] : linesStyled.slice(actionsIdx + 1);
+    const scenarioObj = this.scenarioData[s.scenario];
+    const showChat = actionsIdx !== -1 && scenarioObj.actions.length > 0;
+    const chatMessages = s.chat.map((m, i) => {
+      if (m.role === 'tool') {
+        return {
+          id: m.id, isTool: true, cmd: m.cmd, output: m.output,
+          statusLabel: m.status === 'running' ? 'running…' : 'done ✓',
+          statusStyle: { color: m.status === 'running' ? '#ffc857' : '#33ff66', fontSize: '13px' }
+        };
+      }
+      return {
+        id: 'txt-' + i, isTool: false,
+        text: (m.role === 'user' ? '❯ ' : '') + m.text,
+        style: this.getChatMsgStyle(m.role)
+      };
+    });
+    const commandLine = 'sanity_check.py kbf 60 --demo --ai --html --scenario=' + s.scenario;
+    const runBtnLabel = s.running ? 'RUNNING...' : (s.phase === 'done' ? 'RUN AGAIN' : 'RUN CHECK');
+    const chatInputStyle = { flex: 1, background: 'transparent', border: 'none', borderBottom: '1px solid rgba(51,255,102,0.25)', color: '#baffc9', fontFamily: 'inherit', fontSize: '13.5px', padding: '4px 2px', outline: 'none', opacity: s.chatBusy ? 0.5 : 1 };
+
+    return html`
+    <div style="width:100vw;height:100vh;background:#0a0f0a;color:#33ff66;font-family:'JetBrains Mono', ui-monospace, 'SF Mono', Consolas, monospace;display:flex;flex-direction:column;padding:28px 34px;overflow:hidden;">
+
+      <div style="border-bottom:1px solid rgba(51,255,102,0.18);padding-bottom:16px;margin-bottom:14px;flex-shrink:0;">
+        <div style="font-size:15px;color:#7fdca0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;">
+          <span>xse@mgmt-01:~$</span>
+          <span style="color:#baffc9;font-weight:600;">${commandLine}</span>
+          <span style="display:inline-block;width:9px;height:16px;background:#33ff66;animation:blink 1s step-end infinite;"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;margin-top:14px;flex-wrap:wrap;font-size:13px;color:#5f8f6a;">
+          <span>scenario:</span>
+          <button type="button" style=${this.getScenarioBtnStyle('healthy', s.scenario, s.running)} onClick=${() => this.selectScenario('healthy')}>HEALTHY</button>
+          <button type="button" style=${this.getScenarioBtnStyle('degraded', s.scenario, s.running)} onClick=${() => this.selectScenario('degraded')}>DEGRADED</button>
+          <button type="button" style=${this.getScenarioBtnStyle('critical', s.scenario, s.running)} onClick=${() => this.selectScenario('critical')}>CRITICAL</button>
+          <span style="width:1px;height:18px;background:rgba(51,255,102,0.2);margin:0 6px;"></span>
+          <button type="button" style=${this.getRunBtnStyle(s.running)} onClick=${() => this.startRun()}>▶ ${runBtnLabel}</button>
+        </div>
+      </div>
+
+      <div ref=${this.outputRef} style="flex:1;overflow-y:auto;font-size:14.5px;line-height:1.6;padding-right:6px;">
+
+        ${topLines.map((ln, i) => html`<div key=${'t' + i} style=${ln.style}>${ln.text}</div>`)}
+
+        ${showChat && html`
+          <div style="display:flex;flex-direction:column;gap:2px;margin:10px 0 8px 22px;border-left:2px solid rgba(51,255,102,0.2);padding-left:14px;">
+            ${chatMessages.map(msg => msg.isTool ? html`
+              <div key=${msg.id} style="margin:6px 0;border:1px solid rgba(127,219,255,0.25);border-radius:3px;padding:8px 10px;background:rgba(127,219,255,0.04);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                  <span style="color:#8fd4ff;">⚙ ${msg.cmd}</span>
+                  <span style=${msg.statusStyle}>${msg.statusLabel}</span>
+                </div>
+                ${msg.output.length > 0 && html`
+                  <div style="margin-top:6px;padding-left:14px;border-left:1px solid rgba(127,219,255,0.2);color:#5f8f6a;font-size:13px;white-space:pre-wrap;">
+                    ${msg.output.map((ol, j) => html`<div key=${j}>${ol}</div>`)}
+                  </div>
+                `}
+              </div>
+            ` : html`
+              <div key=${msg.id} style=${msg.style}>${msg.text}</div>
+            `)}
+            <div style="display:flex;align-items:center;gap:8px;margin:8px 0 4px;">
+              <span style="color:#5f8f6a;font-size:13px;">❯</span>
+              <input type="text" name="agent-chat" value=${s.chatInput} disabled=${s.chatBusy} onInput=${e => this.setState({ chatInput: e.target.value })} onKeyDown=${e => { if (e.key === 'Enter') this.submitChatInput(); }} placeholder="tell me what to run, or ask why..." style=${chatInputStyle} />
+              <button type="button" style=${this.getSendBtnStyle(s.chatBusy)} disabled=${s.chatBusy} onClick=${() => this.submitChatInput()}>Send</button>
+            </div>
+          </div>
+        `}
+
+        ${bottomLines.map((ln, i) => html`<div key=${'b' + i} style=${ln.style}>${ln.text}</div>`)}
+
+      </div>
+
+      <div style="flex-shrink:0;text-align:right;font-size:11px;color:#3d5c43;padding-top:8px;">NiCE Sparkathon 2026 · AI First</div>
+    </div>
+    `;
+  }
+}
+
+render(html`<${App} />`, document.getElementById('app'));
+</script>
+</body>
+</html>
